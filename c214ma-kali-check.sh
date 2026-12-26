@@ -17,8 +17,8 @@ warn() { echo -e "  [${YELLOW}WARN${NC}] $1"; ((++WARN_COUNT)); }
 fail() { echo -e "  [${RED}FAIL${NC}] $1"; ((++FAIL_COUNT)); }
 head_sec() { echo -e "\n${CYAN}${BOLD}=== $1 ===${NC}"; }
 
-echo -e "${BOLD}ASUS Chromebook C214MA (AMPTON) — Daily Driver & Kali Audit${NC}"
-echo "Date: $(date '+%Y-%m-%d %H:%M:%S') | Kernel: $(uname -r)"
+echo -e "${BOLD}ASUS Chromebook C214MA (AMPTON) — Daily Driver & Sleeper Audit (v3)${NC}"
+echo "Date: $(date '+%Y-%m-%d %H:%M:%S %Z') | Kernel: $(uname -r)"
 
 # ---------------------------------------------------------
 head_sec "1. FIRMWARE, CPU, THERMALS & KERNEL"
@@ -61,15 +61,16 @@ else
     warn "thermald is not active (Install/enable thermald to prevent fanless throttling)"
 fi
 
+IGNORE_DMESG="SGX disabled or unsupported|cros-ec-keyb GOOG0007:00|ASoC: driver name too long 'sof-glkrt5682max'"
 if dmesg -l err,crit,alert,emerg >/dev/null 2>&1; then
-    ERR_CNT=$(dmesg -l err,crit,alert,emerg | wc -l)
+    ERR_CNT=$(dmesg -l err,crit,alert,emerg | grep -Ev "$IGNORE_DMESG" | wc -l)
     if [ "$ERR_CNT" -eq 0 ]; then
-        pass "Zero kernel/firmware errors in dmesg"
+        pass "Zero unexpected kernel/firmware errors in dmesg"
     else
-        warn "$ERR_CNT kernel error(s) logged since boot (Inspect with: dmesg -l err,crit)"
+        warn "$ERR_CNT unexpected kernel error(s) logged (Inspect with: dmesg -l err,crit)"
     fi
 else
-    warn "dmesg restricted (Run with sudo to inspect kernel error buffer)"
+    warn "dmesg restricted (Run as root/sudo to inspect kernel error buffer)"
 fi
 
 # ---------------------------------------------------------
@@ -88,7 +89,7 @@ if swapon --show 2>/dev/null | grep -q "zram"; then
         pass "ZRAM compressed swap active ($ZRAM_SIZE)"
     fi
 else
-    warn "ZRAM swap not active (Recommended on 4GB/8GB Celeron systems)"
+    warn "ZRAM swap not active (Recommended on 4GB Celeron systems)"
 fi
 
 SWAPPINESS=$(sysctl -n vm.swappiness 2>/dev/null || echo 60)
@@ -114,14 +115,14 @@ fi
 if systemctl is-enabled --quiet fstrim.timer 2>/dev/null; then
     pass "fstrim.timer enabled (Protects eMMC write speed)"
 else
-    warn "fstrim.timer not enabled (Run: sudo systemctl enable --now fstrim.timer)"
+    warn "fstrim.timer not enabled (Run: systemctl enable --now fstrim.timer)"
 fi
 
 # ---------------------------------------------------------
 head_sec "3. AUDIO, DISPLAY ACCELERATION & CONVERTIBLE INPUT"
 # ---------------------------------------------------------
-if grep -qi "sofglkda7219max" /proc/asound/cards 2>/dev/null; then
-    pass "Intel SOF Gemini Lake audio (sof-glkda7219max) initialized"
+if grep -qi "sofglkrt5682ma" /proc/asound/cards 2>/dev/null; then
+    pass "Intel SOF Gemini Lake audio (sof-glkrt5682max) initialized"
 elif aplay -l 2>/dev/null | grep -qi "sof"; then
     pass "Intel SOF internal audio detected"
 elif aplay -l 2>/dev/null | grep -q "card "; then
@@ -152,6 +153,13 @@ if grep -qiE "touch|wacom|elan|stylus" /proc/bus/input/devices 2>/dev/null; then
     pass "Touchscreen / Stylus digitizer detected in input bus"
 else
     warn "Touchscreen / Stylus input device not detected"
+fi
+
+if grep -qi "Intel Virtual Buttons" /proc/bus/input/devices 2>/dev/null && \
+   grep -qi "Tablet Mode Switch" /proc/bus/input/devices 2>/dev/null; then
+    pass "Side volume rocker (Intel Virtual Buttons) & Tablet Mode Switch registered"
+else
+    warn "Side volume buttons or Tablet Mode Switch missing from input bus"
 fi
 
 # ---------------------------------------------------------
@@ -207,8 +215,26 @@ else
 fi
 
 # ---------------------------------------------------------
-head_sec "5. PORTABLE PENTESTING, WIRELESS & OPSEC AUDIT"
+head_sec "5. CLOCK SYNC, WIRELESS & SLEEPER OPSEC AUDIT"
 # ---------------------------------------------------------
+NTP_ACTIVE=$(timedatectl show -p NTP --value 2>/dev/null)
+NTP_SYNCED=$(timedatectl show -p NTPSynchronized --value 2>/dev/null)
+SYS_TZ=$(timedatectl show -p Timezone --value 2>/dev/null || timedatectl status 2>/dev/null | awk '/Time zone:/ {print $3}')
+if [ "$NTP_SYNCED" = "yes" ]; then
+    pass "NTP clock synchronized (Service: ${NTP_ACTIVE:-active}, TZ: ${SYS_TZ:-unknown})"
+elif [ "$NTP_ACTIVE" = "yes" ]; then
+    warn "NTP service enabled, waiting for clock sync (TZ: ${SYS_TZ:-unknown})"
+else
+    warn "NTP synchronization inactive (Install systemd-timesyncd & run: timedatectl set-ntp true)"
+fi
+
+CUR_HOST=$(hostname 2>/dev/null)
+if [ -n "$CUR_HOST" ] && [ "$CUR_HOST" != "kali" ]; then
+    pass "Sleeper hostname active: '$CUR_HOST' (No 'kali' network broadcast)"
+else
+    warn "Hostname is still 'kali' (Rename via: hostnamectl set-hostname debian)"
+fi
+
 if rfkill list 2>/dev/null | grep -qi "Soft blocked: yes"; then
     warn "One or more wireless radios are soft-blocked in rfkill"
 else
@@ -255,7 +281,7 @@ REG_COUNTRY=$(iw reg get 2>/dev/null | awk '/^country/ {print $2; exit}' | tr -d
 if [ -n "$REG_COUNTRY" ] && [ "$REG_COUNTRY" != "00" ]; then
     pass "Wireless regulatory domain set to $REG_COUNTRY"
 else
-    warn "Wireless regdomain is '00' (Set with 'sudo iw reg set IN' for full channel/TX support)"
+    warn "Wireless regdomain is '00' (Set with 'iw reg set IN' for full channel/TX support)"
 fi
 
 if grep -rnE "cloned-mac-address=(random|stable)" /etc/NetworkManager/ 2>/dev/null | grep -vq "^#"; then
@@ -284,7 +310,7 @@ for tool in "${CORE_TOOLS[@]}"; do
     fi
 done
 if [ ${#MISSING_TOOLS[@]} -eq 0 ]; then
-    pass "All core Kali CLI tools present (${CORE_TOOLS[*]})"
+    pass "All core CLI tools present (${CORE_TOOLS[*]})"
 else
     warn "Missing tools (likely kali-linux-default not full): ${MISSING_TOOLS[*]}"
 fi
