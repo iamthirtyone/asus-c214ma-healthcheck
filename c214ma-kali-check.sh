@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PATH="$PATH:/sbin:/usr/sbin"
 
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -11,16 +12,16 @@ PASS_COUNT=0
 WARN_COUNT=0
 FAIL_COUNT=0
 
-pass() { echo -e "  [${GREEN}PASS${NC}] $1"; ((PASS_COUNT++)); }
-warn() { echo -e "  [${YELLOW}WARN${NC}] $1"; ((WARN_COUNT++)); }
-fail() { echo -e "  [${RED}FAIL${NC}] $1"; ((FAIL_COUNT++)); }
+pass() { echo -e "  [${GREEN}PASS${NC}] $1"; ((++PASS_COUNT)); }
+warn() { echo -e "  [${YELLOW}WARN${NC}] $1"; ((++WARN_COUNT)); }
+fail() { echo -e "  [${RED}FAIL${NC}] $1"; ((++FAIL_COUNT)); }
 head_sec() { echo -e "\n${CYAN}${BOLD}=== $1 ===${NC}"; }
 
 echo -e "${BOLD}ASUS Chromebook C214MA (AMPTON) — Daily Driver & Kali Audit${NC}"
 echo "Date: $(date '+%Y-%m-%d %H:%M:%S') | Kernel: $(uname -r)"
 
 # ---------------------------------------------------------
-head_sec "1. FIRMWARE, CPU & THERMALS"
+head_sec "1. FIRMWARE, CPU, THERMALS & KERNEL"
 # ---------------------------------------------------------
 BIOS_VER=$(cat /sys/class/dmi/id/bios_version 2>/dev/null || echo "Unknown")
 BOARD_NAME=$(cat /sys/class/dmi/id/board_name 2>/dev/null || echo "Unknown")
@@ -28,6 +29,12 @@ if [[ "$BIOS_VER" == *"MrChromebox"* ]]; then
     pass "Firmware: $BIOS_VER (Board: $BOARD_NAME)"
 else
     warn "Firmware: $BIOS_VER (Expected MrChromebox UEFI)"
+fi
+
+if lsmod | grep -q "^cros_ec_lpcs"; then
+    pass "cros_ec_lpcs kernel module loaded (ChromeOS EC active)"
+else
+    fail "cros_ec_lpcs not loaded (Battery limits & EC sensors unavailable)"
 fi
 
 MAX_TEMP=0
@@ -54,6 +61,17 @@ else
     warn "thermald is not active (Install/enable thermald to prevent fanless throttling)"
 fi
 
+if dmesg -l err,crit,alert,emerg >/dev/null 2>&1; then
+    ERR_CNT=$(dmesg -l err,crit,alert,emerg | wc -l)
+    if [ "$ERR_CNT" -eq 0 ]; then
+        pass "Zero kernel/firmware errors in dmesg"
+    else
+        warn "$ERR_CNT kernel error(s) logged since boot (Inspect with: dmesg -l err,crit)"
+    fi
+else
+    warn "dmesg restricted (Run with sudo to inspect kernel error buffer)"
+fi
+
 # ---------------------------------------------------------
 head_sec "2. MEMORY, ZRAM & eMMC STORAGE"
 # ---------------------------------------------------------
@@ -62,10 +80,22 @@ AVAIL_RAM_MB=$(awk '/MemAvailable/ {printf "%.0f", $2/1024}' /proc/meminfo)
 pass "RAM: ${AVAIL_RAM_MB} MB available / ${TOTAL_RAM_MB} MB total"
 
 if swapon --show 2>/dev/null | grep -q "zram"; then
-    ZRAM_SIZE=$(swapon --show --noheadings | awk '/zram/ {print $3}')
-    pass "ZRAM compressed swap is active ($ZRAM_SIZE)"
+    ZRAM_SIZE=$(swapon --show --noheadings | awk '/zram/ {s = s (s ? ", " : "") $3} END {print s}')
+    ZRAM_ALG=$(grep -o '\[[^]]*\]' /sys/block/zram0/comp_algorithm 2>/dev/null | tr -d '[]')
+    if [ -n "$ZRAM_ALG" ]; then
+        pass "ZRAM compressed swap active ($ZRAM_SIZE, algo: $ZRAM_ALG)"
+    else
+        pass "ZRAM compressed swap active ($ZRAM_SIZE)"
+    fi
 else
     warn "ZRAM swap not active (Recommended on 4GB/8GB Celeron systems)"
+fi
+
+SWAPPINESS=$(sysctl -n vm.swappiness 2>/dev/null || echo 60)
+if [ "$SWAPPINESS" -ge 100 ]; then
+    pass "vm.swappiness=$SWAPPINESS (Tuned to favor ZRAM over eMMC)"
+else
+    warn "vm.swappiness=$SWAPPINESS (Set to 100-150 so ZRAM is favored over eMMC)"
 fi
 
 ROOT_USE=$(df -h / | awk 'NR==2 {print $5}' | tr -d '%')
@@ -76,6 +106,11 @@ else
     warn "Root eMMC storage is ${ROOT_USE}% full (${ROOT_AVAIL} free — run apt clean)"
 fi
 
+if [ -r /sys/block/mmcblk0/device/life_time ]; then
+    EMMC_LIFE=$(cat /sys/block/mmcblk0/device/life_time)
+    pass "eMMC wear register: $EMMC_LIFE (0x01=0-10% used, 0x0A=90-100%)"
+fi
+
 if systemctl is-enabled --quiet fstrim.timer 2>/dev/null; then
     pass "fstrim.timer enabled (Protects eMMC write speed)"
 else
@@ -83,9 +118,11 @@ else
 fi
 
 # ---------------------------------------------------------
-head_sec "3. AUDIO, DISPLAY ACCELERATION & CHROMEBOOK INPUT"
+head_sec "3. AUDIO, DISPLAY ACCELERATION & CONVERTIBLE INPUT"
 # ---------------------------------------------------------
-if aplay -l 2>/dev/null | grep -qi "sof"; then
+if grep -qi "sofglkda7219max" /proc/asound/cards 2>/dev/null; then
+    pass "Intel SOF Gemini Lake audio (sof-glkda7219max) initialized"
+elif aplay -l 2>/dev/null | grep -qi "sof"; then
     pass "Intel SOF internal audio detected"
 elif aplay -l 2>/dev/null | grep -q "card "; then
     warn "Audio card detected, but not Intel SOF (Verify speakers & headphone jack)"
@@ -100,9 +137,15 @@ else
 fi
 
 if systemctl is-active --quiet croskbd; then
-    pass "croskbd active (Top-row keys & 360° tablet mode mapped)"
+    pass "croskbd active (Top-row keys & 360° hinge events mapped)"
 else
-    warn "croskbd service not active (Top-row keys / tablet rotation may not trigger)"
+    warn "croskbd service not active (Top-row keys / tablet mode may not trigger)"
+fi
+
+if systemctl is-active --quiet iio-sensor-proxy; then
+    pass "iio-sensor-proxy active (360° tablet screen auto-rotation ready)"
+else
+    warn "iio-sensor-proxy inactive (Screen will not auto-rotate in tablet mode)"
 fi
 
 if grep -qiE "touch|wacom|elan|stylus" /proc/bus/input/devices 2>/dev/null; then
@@ -112,7 +155,7 @@ else
 fi
 
 # ---------------------------------------------------------
-head_sec "4. BATTERY CARE, TLP & SLEEP STATE"
+head_sec "4. BATTERY CARE, USB-C PD, TLP & SLEEP STATE"
 # ---------------------------------------------------------
 BAT_DIR=$(ls -d /sys/class/power_supply/BAT* 2>/dev/null | head -n1)
 if [ -n "$BAT_DIR" ]; then
@@ -137,10 +180,23 @@ else
     fail "Battery interface (/sys/class/power_supply/BAT*) not detected"
 fi
 
+for pd in /sys/class/power_supply/CROS_USBPD_CHARGER* /sys/class/power_supply/ucsi*; do
+    if [ -r "$pd/online" ] && [ "$(cat "$pd/online" 2>/dev/null)" = "1" ]; then
+        VOLT_MV=$(( $(cat "$pd/voltage_now" 2>/dev/null || echo 0) / 1000 ))
+        pass "USB-C PD charger online at ${VOLT_MV} mV"
+    fi
+done
+
 if systemctl is-active --quiet tlp && systemctl is-active --quiet tlp-pd; then
     pass "TLP and tlp-pd power profile services are active"
 else
     warn "TLP or tlp-pd service is not running"
+fi
+
+if grep -rnE "^(USB_AUTOSUSPEND=0|USB_DENYLIST=)" /etc/tlp.conf /etc/tlp.d/ 2>/dev/null | grep -q .; then
+    pass "TLP USB autosuspend exception configured (Protects external Wi-Fi adapters)"
+else
+    warn "TLP USB autosuspend active (Exclude external Wi-Fi USB IDs via USB_DENYLIST in TLP)"
 fi
 
 SLEEP_MODE=$(cat /sys/power/mem_sleep 2>/dev/null || echo "unknown")
@@ -151,7 +207,7 @@ else
 fi
 
 # ---------------------------------------------------------
-head_sec "5. PORTABLE HACKING & WIRELESS AUDIT"
+head_sec "5. PORTABLE PENTESTING, WIRELESS & OPSEC AUDIT"
 # ---------------------------------------------------------
 if rfkill list 2>/dev/null | grep -qi "Soft blocked: yes"; then
     warn "One or more wireless radios are soft-blocked in rfkill"
@@ -164,21 +220,60 @@ if [ "$WIFI_IFACES" -ge 2 ]; then
     pass "Multiple Wi-Fi interfaces detected ($WIFI_IFACES) — External USB adapter ready"
 elif [ "$WIFI_IFACES" -eq 1 ]; then
     pass "Internal Wi-Fi active (1 interface — Intel Wireless-AC 9560)"
-    warn "No external USB Wi-Fi adapter plugged in (Internal Intel 9560 supports passive monitor mode, but external USB adapter is recommended for reliable packet injection)"
+    warn "No external USB Wi-Fi adapter plugged in (Internal Intel 9560 supports passive monitor mode, but external USB adapter is recommended for packet injection)"
 else
     fail "No wireless network interfaces detected"
 fi
 
-if command -v iw >/dev/null 2>&1 && iw list 2>/dev/null | grep -A 10 "Supported interface modes" | grep -qw "monitor"; then
-    pass "Kernel/driver supports 802.11 monitor mode"
+MON_PHYS=()
+if command -v iw >/dev/null 2>&1; then
+    for phy_path in /sys/class/ieee80211/*; do
+        [ -e "$phy_path" ] || continue
+        phy=$(basename "$phy_path")
+        if iw phy "$phy" info 2>/dev/null | awk '
+            /Supported interface modes:/ { flag=1; next }
+            flag && !/^[[:space:]]*\*/ { flag=0 }
+            flag && /\* monitor$/ { found=1 }
+            END { exit !found }
+        '; then
+            IFACE_NAME=$(ls "$phy_path/device/net" 2>/dev/null | head -n1)
+            if [ -n "$IFACE_NAME" ]; then
+                MON_PHYS+=("$phy ($IFACE_NAME)")
+            else
+                MON_PHYS+=("$phy")
+            fi
+        fi
+    done
+fi
+if [ ${#MON_PHYS[@]} -gt 0 ]; then
+    pass "802.11 monitor mode supported on: ${MON_PHYS[*]}"
 else
-    warn "Monitor mode not reported by 'iw list'"
+    warn "Monitor mode not reported by 'iw' on any phy"
+fi
+
+REG_COUNTRY=$(iw reg get 2>/dev/null | awk '/^country/ {print $2; exit}' | tr -d ':')
+if [ -n "$REG_COUNTRY" ] && [ "$REG_COUNTRY" != "00" ]; then
+    pass "Wireless regulatory domain set to $REG_COUNTRY"
+else
+    warn "Wireless regdomain is '00' (Set with 'sudo iw reg set IN' for full channel/TX support)"
+fi
+
+if grep -rnE "cloned-mac-address=(random|stable)" /etc/NetworkManager/ 2>/dev/null | grep -vq "^#"; then
+    pass "NetworkManager MAC address randomization configured"
+else
+    warn "NetworkManager MAC randomization not configured in /etc/NetworkManager/conf.d/"
 fi
 
 if systemctl is-active --quiet bluetooth; then
     pass "Bluetooth service is active"
 else
     warn "Bluetooth service is inactive"
+fi
+
+if [ -d "/lib/modules/$(uname -r)/build" ]; then
+    pass "Kernel headers present for $(uname -r) (DKMS Wi-Fi drivers supported)"
+else
+    warn "Missing linux-headers-$(uname -r) (External USB Wi-Fi DKMS modules will fail)"
 fi
 
 CORE_TOOLS=(nmap aircrack-ng tshark msfconsole sqlmap hydra john hashcat responder)
@@ -194,6 +289,13 @@ else
     warn "Missing tools (likely kali-linux-default not full): ${MISSING_TOOLS[*]}"
 fi
 
+if (command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active") || \
+   (command -v nft >/dev/null 2>&1 && [ -n "$(nft list ruleset 2>/dev/null)" ]); then
+    pass "Host firewall rules active"
+else
+    warn "No active host firewall rules detected (ufw/nftables)"
+fi
+
 HEAVY_SVCS=()
 for svc in postgresql apache2 mysql docker; do
     if systemctl is-active --quiet "$svc" 2>/dev/null; then
@@ -201,7 +303,7 @@ for svc in postgresql apache2 mysql docker; do
     fi
 done
 if [ ${#HEAVY_SVCS[@]} -eq 0 ]; then
-    pass "No heavy background daemons (Postgres/Apache/MySQL) wasting idle RAM"
+    pass "No heavy background daemons (Postgres/Apache/MySQL/Docker) wasting idle RAM"
 else
     warn "Heavy services running in background: ${HEAVY_SVCS[*]} (Stop when not pentesting to save RAM/battery)"
 fi
