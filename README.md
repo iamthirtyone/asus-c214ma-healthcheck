@@ -49,7 +49,7 @@ Most checks use built-in Linux utilities, though a few optional packages give mo
 
 ## Usage
 
-1. Make the script executable:
+1. Make the script executable & run:
    ```bash
    chmod +x audit-c214ma.sh
    sudo ./audit-c214ma.sh
